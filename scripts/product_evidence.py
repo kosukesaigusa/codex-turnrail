@@ -10,6 +10,7 @@ SCENARIOS = {
     "code_mode",
     "bridge_routed_turn",
     "scheduled_automation",
+    "app_tool_routing",
     "desktop_startup_command",
     "account_switch",
     "title_routing",
