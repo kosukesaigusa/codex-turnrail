@@ -154,13 +154,54 @@ struct RouterEngineBridgeOfficialTests {
       #expect(try RouterJSON.string(calls[0].body.value).contains("automation_update"))
       #expect(try runtime.ledger.bound(thread + "/" + turn) == accounts.second.account.id)
     }
+
+    let peerCreated = try client.request(
+      "peer-thread", "thread/start",
+      [
+        "cwd": rootURL.path, "ephemeral": true, "threadSource": "agent_created_thread",
+        "baseInstructions": "Use only Code Mode to calculate 6 * 7.",
+      ])
+    let peer = try RouterJSON.text(RouterJSON.map(peerCreated, "thread"), "id")
+    for (index, entry) in [
+      ("app_tool_create_thread", "create_thread"),
+      ("app_tool_send_message", "send_message_to_thread"),
+    ].enumerated() {
+      let (trigger, tool) = entry
+      accounts.choose(accounts.second.account.id)
+      backend.onNextRequest { accounts.choose(accounts.first.account.id) }
+      let started = try client.request(
+        "app-tool-\(index)", "turn/start",
+        [
+          "threadId": peer, "turnTrigger": trigger, "input": [Any](),
+          "toolOutput": [
+            "name": tool, "namespace": "codex_app",
+            "output": "Use Code Mode for this delegated task.",
+          ],
+        ])
+      let turn = try RouterJSON.text(RouterJSON.map(started, "turn"), "id")
+      let finishedTurn = try RouterJSON.map(client.notification("turn/completed"), "turn")
+      try #require(finishedTurn["status"] as? String == "completed", "\(trigger)")
+      #expect(try RouterJSON.text(finishedTurn, "id") == turn)
+      let calls = backend.requests(for: turn)
+      try #require(calls.count == 2, "\(trigger)")
+      #expect(calls.allSatisfy { $0.account == accounts.second.account.id })
+      #expect(
+        try calls.allSatisfy {
+          let metadata = try RouterRequest.metadata($0.body.value)
+          return metadata["turn_trigger"] as? String == trigger
+            && metadata["thread_source"] as? String == "agent_created_thread"
+        })
+      #expect(try RouterJSON.string(calls[0].body.value).contains(tool))
+      #expect(try runtime.ledger.bound(peer + "/" + turn) == accounts.second.account.id)
+    }
     try desktopInput.fileHandleForWriting.close()
     try #require(finished.wait(timeout: .now() + 15) == .success)
     #expect(result.status == 0)
     #expect(result.error == nil)
     if let proof = ProcessInfo.processInfo.environment["CODEX_TURNRAIL_TEST_BRIDGE_PROOF"] {
       try RouterJSON.writePrivate(
-        Data("bridge_routed_turn\nscheduled_automation\n".utf8), to: URL(filePath: proof))
+        Data("bridge_routed_turn\nscheduled_automation\napp_tool_routing\n".utf8),
+        to: URL(filePath: proof))
     }
   }
 }

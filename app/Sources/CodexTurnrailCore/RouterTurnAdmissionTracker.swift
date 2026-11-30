@@ -6,6 +6,8 @@ enum RouterAdmittedTurnTrigger: String {
   case immediateHeartbeat = "automation_heartbeat_run_now"
   case scheduledAutomation = "automation_cron_scheduled"
   case immediateAutomation = "automation_cron_run_now"
+  case appToolCreateThread = "app_tool_create_thread"
+  case appToolSendMessage = "app_tool_send_message"
 }
 
 /// Correlates desktop turn requests with the Engine's confirmed turn and directory.
@@ -39,6 +41,12 @@ final class RouterTurnAdmissionTracker: @unchecked Sendable {
     case .scheduledHeartbeat, .immediateHeartbeat, .scheduledAutomation, .immediateAutomation:
       guard let output = params["toolOutput"] as? [String: Any],
         output["name"] as? String == "automation_update",
+        output["namespace"] as? String == "codex_app"
+      else { return nil }
+    case .appToolCreateThread, .appToolSendMessage:
+      let expected = trigger == .appToolCreateThread ? "create_thread" : "send_message_to_thread"
+      guard let output = params["toolOutput"] as? [String: Any],
+        output["name"] as? String == expected,
         output["namespace"] as? String == "codex_app"
       else { return nil }
     }
