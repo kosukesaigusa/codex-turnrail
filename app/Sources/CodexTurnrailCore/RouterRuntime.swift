@@ -355,7 +355,7 @@ final class RouterRuntime: @unchecked Sendable {
             || previous["generation"] as? String != connection.generation
         {
           guard identity.expandedInputBytes <= RouterLimits.reconstructedHistoryBytes else {
-            throw RouterFailure("Response history exceeds the supported reconstruction size.")
+            throw RouterFailure(RouterLimits.reconstructionMessage)
           }
           input = try RouterRequest.expanded(body, thread: thread, ledger: ledger).0
         } else {

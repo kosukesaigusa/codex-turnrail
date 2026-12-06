@@ -144,7 +144,7 @@ struct RouterMemoryTests {
     } else {
       #expect(event["type"] as? String == "error")
       let error = try RouterJSON.map(event, "error")
-      #expect(try RouterJSON.text(error, "message").contains("reconstruction size"))
+      #expect(try RouterJSON.text(error, "message").contains("128 MiB reconstruction limit"))
       #expect(upstream.sentInputCount == 0)
     }
   }

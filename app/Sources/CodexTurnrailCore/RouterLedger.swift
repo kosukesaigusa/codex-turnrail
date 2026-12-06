@@ -347,7 +347,7 @@ final class RouterLedger: @unchecked Sendable {
       let data = try readMessage(key)
       byteCount += data.count
       guard byteCount <= RouterLimits.reconstructedHistoryBytes else {
-        throw RouterFailure("Response history exceeds the supported reconstruction size.")
+        throw RouterFailure(RouterLimits.reconstructionMessage)
       }
       return try RouterJSON.object(data)
     }
