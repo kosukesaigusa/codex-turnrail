@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 protocol RouterUpstream: Sendable {
@@ -190,6 +191,7 @@ final class RouterWebSocket: RouterUpstream, @unchecked Sendable {
 final class RouterMessages: @unchecked Sendable {
   private let condition = NSCondition()
   private var messages: [Data] = []
+  private var queuedBytes = 0
   private var stopped = false
   private var singleRequest = false
   private var upstream: (any RouterUpstream)?
@@ -207,11 +209,14 @@ final class RouterMessages: @unchecked Sendable {
       do {
         while let message = try socket.message() {
           self.condition.lock()
-          if self.stopped || self.messages.count >= 8 {
+          if self.stopped || self.messages.count >= 8
+            || self.queuedBytes > RouterLimits.requestBytes - message.count
+          {
             self.condition.unlock()
             break
           }
           self.messages.append(message)
+          self.queuedBytes += message.count
           self.condition.signal()
           self.condition.unlock()
         }
@@ -223,6 +228,7 @@ final class RouterMessages: @unchecked Sendable {
     condition.lock()
     singleRequest = true
     messages = [request]
+    queuedBytes = request.count
     condition.unlock()
     socket.waitUntilClosed()
     socket.onClose { self.stop() }
@@ -238,7 +244,9 @@ final class RouterMessages: @unchecked Sendable {
     defer { condition.unlock() }
     while !stopped && messages.isEmpty && !singleRequest { condition.wait() }
     if stopped || messages.isEmpty { return nil }
-    return messages.removeFirst()
+    let message = messages.removeFirst()
+    queuedBytes -= message.count
+    return message
   }
 
   func attach(_ socket: any RouterUpstream) throws {
@@ -273,6 +281,12 @@ final class RouterMessages: @unchecked Sendable {
 }
 
 enum RouterRequest {
+  struct Identity {
+    let fingerprint: String
+    let previous: [String: Any]?
+    let expandedInputBytes: Int
+  }
+
   /// Persist client deltas; content-addressed messages avoid repeated full conversation copies.
   static func history(_ body: [String: Any], thread: String, output: [[String: Any]]) throws
     -> [String: Any]
@@ -380,14 +394,50 @@ enum RouterRequest {
     return result
   }
 
-  static func fingerprint(_ body: [String: Any], input: [[String: Any]], turn: String) throws
-    -> String
-  {
+  static func fingerprint(
+    _ body: [String: Any], thread: String, ledger: RouterLedger, turn: String
+  ) throws -> Identity {
+    let input = try RouterJSON.array(body, "input")
     var identity = body
     identity.removeValue(forKey: "previous_response_id")
     identity.removeValue(forKey: "client_metadata")
     identity.removeValue(forKey: "stream")
-    identity["input"] = input
-    return RouterJSON.hash(try RouterJSON.data(["turn": turn, "request": identity]))
+    let marker = "turnrail-input-" + UUID().uuidString
+    identity["input"] = marker
+    let envelope = try RouterJSON.data(["turn": turn, "request": identity])
+    let encodedMarker = Data(("\"" + marker + "\"").utf8)
+    guard let range = envelope.range(of: encodedMarker),
+      envelope.range(of: encodedMarker, in: range.upperBound..<envelope.endIndex) == nil
+    else { throw RouterFailure("Could not construct a unique request identity.") }
+
+    var hash = SHA256()
+    hash.update(data: envelope[..<range.lowerBound])
+    hash.update(data: Data("[".utf8))
+    var first = true
+    var expandedInputBytes = 2
+    func append(_ data: Data) throws {
+      let (nextSize, overflow) = expandedInputBytes.addingReportingOverflow(
+        data.count + (first ? 0 : 1))
+      guard !overflow else { throw RouterFailure("Response history size is invalid.") }
+      expandedInputBytes = nextSize
+      if !first { hash.update(data: Data(",".utf8)) }
+      first = false
+      hash.update(data: data)
+    }
+    let previous: [String: Any]?
+    if body["previous_response_id"] == nil || body["previous_response_id"] is NSNull {
+      previous = nil
+    } else {
+      previous = try ledger.visitHistory(
+        RouterJSON.text(body, "previous_response_id"), thread: thread, visit: append)
+    }
+    for item in input {
+      try autoreleasepool { try append(RouterJSON.data(item)) }
+    }
+    hash.update(data: Data("]".utf8))
+    hash.update(data: envelope[range.upperBound...])
+    return Identity(
+      fingerprint: hash.finalize().map { String(format: "%02x", $0) }.joined(),
+      previous: previous, expandedInputBytes: expandedInputBytes)
   }
 }

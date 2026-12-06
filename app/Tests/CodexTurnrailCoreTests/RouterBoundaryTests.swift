@@ -148,6 +148,57 @@ struct RouterBoundaryTests {
   }
 
   @Test
+  func streamedHistoryRetainsCanonicalRequestIdentityAndRejectsCorruption() throws {
+    let root = try RouterTestDirectory()
+    let ledger = try RouterLedger(root: root.url)
+    let original: [[String: Any]] = [
+      ["type": "message", "content": "日本語 / quoted \"text\"\n"],
+      ["type": "function_call_output", "output": ["input": [], "value": 1]],
+    ]
+    let answer: [[String: Any]] = [["type": "message", "content": "answer"]]
+    try ledger.saveHistory(
+      id: "first", value: ["thread": "task", "input": original, "output": answer])
+    try ledger.saveHistory(
+      id: "second",
+      value: [
+        "thread": "task", "previous": "first",
+        "input": [["type": "message", "content": "second input"]],
+        "output": [["type": "message", "content": "second answer"]],
+      ])
+    let body: [String: Any] = [
+      "type": "response.create", "previous_response_id": "second",
+      "input": [["type": "message", "content": "follow-up"]],
+      "tools": [["input": []]], "model": "fixture", "stream": true,
+    ]
+    let (input, _) = try RouterRequest.expanded(body, thread: "task", ledger: ledger)
+    var identity = body
+    identity.removeValue(forKey: "previous_response_id")
+    identity.removeValue(forKey: "client_metadata")
+    identity.removeValue(forKey: "stream")
+    identity["input"] = input
+    let expected = try RouterJSON.hash(RouterJSON.data(["turn": "task/turn", "request": identity]))
+    let actual = try RouterRequest.fingerprint(
+      body, thread: "task", ledger: ledger, turn: "task/turn")
+    #expect(actual.fingerprint == expected)
+    var full = body
+    full.removeValue(forKey: "previous_response_id")
+    full["input"] = input
+    #expect(
+      try RouterRequest.fingerprint(full, thread: "task", ledger: ledger, turn: "task/turn")
+        .fingerprint
+        == expected)
+    #expect(throws: (any Error).self) {
+      try RouterRequest.fingerprint(body, thread: "other", ledger: ledger, turn: "other/turn")
+    }
+    let file = root.url.appending(
+      path: "messages/" + RouterJSON.hash(try RouterJSON.data(original[0])) + ".json")
+    try Data("{}".utf8).write(to: file)
+    #expect(throws: (any Error).self) {
+      try RouterRequest.fingerprint(body, thread: "task", ledger: ledger, turn: "task/turn")
+    }
+  }
+
+  @Test
   func webSocketHandlesFragmentedMaskedJSONAndRejectsUnmaskedClients() throws {
     let pair = try SocketPair()
     try pair.client.write(

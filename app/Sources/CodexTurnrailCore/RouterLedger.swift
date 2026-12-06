@@ -140,24 +140,7 @@ final class RouterLedger: @unchecked Sendable {
 
   func history(_ id: String, thread: String) throws -> [String: Any] {
     try lock.withLock {
-      let histories = try RouterJSON.map(state, "history")
-      var cursor: String? = id
-      var visited = Set<String>()
-      var chain: [[String: Any]] = []
-      while let current = cursor {
-        guard visited.insert(current).inserted, visited.count <= 100000,
-          let record = histories[current] as? [String: Any], record["thread"] as? String == thread
-        else {
-          throw RouterFailure(
-            "The previous response is unknown, corrupt, or belongs to another task.")
-        }
-        chain.append(record)
-        if record["previous"] == nil {
-          cursor = nil
-        } else {
-          cursor = try RouterJSON.text(record, "previous")
-        }
-      }
+      let chain = try historyChain(id, thread: thread)
       guard var result = chain.first else { throw RouterFailure("Missing response history.") }
       var input: [[String: Any]] = []
       var byteCount = 0
@@ -171,6 +154,52 @@ final class RouterLedger: @unchecked Sendable {
       result["output"] = try readMessages(result, field: "output", byteCount: &byteCount)
       return result
     }
+  }
+
+  /// Visit the canonical input and output items without materializing the conversation.
+  func visitHistory(
+    _ id: String, thread: String, visit: (Data) throws -> Void
+  ) throws -> [String: Any] {
+    try lock.withLock {
+      let chain = try historyChain(id, thread: thread)
+      guard let latest = chain.first else { throw RouterFailure("Missing response history.") }
+      for record in chain.reversed() {
+        for field in ["input", "output"] {
+          guard let keys = record[field] as? [String] else {
+            throw RouterFailure("Invalid saved response history.")
+          }
+          for key in keys {
+            try autoreleasepool {
+              let data = try readMessage(key)
+              try visit(RouterJSON.data(RouterJSON.object(data)))
+            }
+          }
+        }
+      }
+      return latest
+    }
+  }
+
+  private func historyChain(_ id: String, thread: String) throws -> [[String: Any]] {
+    let histories = try RouterJSON.map(state, "history")
+    var cursor: String? = id
+    var visited = Set<String>()
+    var chain: [[String: Any]] = []
+    while let current = cursor {
+      guard visited.insert(current).inserted, visited.count <= 100000,
+        let record = histories[current] as? [String: Any], record["thread"] as? String == thread
+      else {
+        throw RouterFailure(
+          "The previous response is unknown, corrupt, or belongs to another task.")
+      }
+      chain.append(record)
+      if record["previous"] == nil {
+        cursor = nil
+      } else {
+        cursor = try RouterJSON.text(record, "previous")
+      }
+    }
+    return chain
   }
 
   func saveHistory(id: String, value: [String: Any]) throws {
@@ -315,16 +344,32 @@ final class RouterLedger: @unchecked Sendable {
       throw RouterFailure("Invalid saved response history.")
     }
     return try keys.map { key in
-      guard key.count == 64, key.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
-        throw RouterFailure("Invalid history content identity.")
-      }
-      let data = try Data(contentsOf: messagesDirectory.appending(path: key + ".json"))
+      let data = try readMessage(key)
       byteCount += data.count
-      guard byteCount <= 64 * 1024 * 1024, RouterJSON.hash(data) == key else {
-        throw RouterFailure("Response history is corrupt or exceeds the supported size.")
+      guard byteCount <= RouterLimits.reconstructedHistoryBytes else {
+        throw RouterFailure("Response history exceeds the supported reconstruction size.")
       }
       return try RouterJSON.object(data)
     }
+  }
+
+  private func readMessage(_ key: String) throws -> Data {
+    guard key.count == 64, key.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
+      throw RouterFailure("Invalid history content identity.")
+    }
+    let file = messagesDirectory.appending(path: key + ".json")
+    let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+    guard let size, size <= RouterLimits.requestBytes else {
+      throw RouterFailure("A saved response item exceeds the supported size.")
+    }
+    let data = try Data(contentsOf: file)
+    guard data.count <= RouterLimits.requestBytes else {
+      throw RouterFailure("A saved response item exceeds the supported size.")
+    }
+    guard RouterJSON.hash(data) == key else {
+      throw RouterFailure("Response history is corrupt.")
+    }
+    return data
   }
 
   private func persist() throws {
