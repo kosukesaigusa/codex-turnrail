@@ -209,6 +209,18 @@ struct RouterBoundaryTests {
   }
 
   @Test
+  func websocketRequestQueueIsBoundedByBytesAsWellAsMessageCount() throws {
+    let messages = RouterMessages()
+    defer { messages.stop() }
+    let half = Data(count: RouterLimits.requestBytes / 2)
+    #expect(messages.enqueue(half))
+    #expect(messages.enqueue(half))
+    #expect(!messages.enqueue(Data([0])))
+    #expect(messages.next()?.count == half.count)
+    #expect(messages.enqueue(Data([0])))
+  }
+
+  @Test
   func webOriginsAndAmbiguousHttpHeadersCannotReachTheRouter() throws {
     for headers in [
       "Origin: https://website.invalid\r\n", "Content-Length: 2\r\nContent-Length: 4\r\n",

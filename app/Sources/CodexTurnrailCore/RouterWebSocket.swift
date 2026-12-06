@@ -208,20 +208,22 @@ final class RouterMessages: @unchecked Sendable {
       defer { self.stop() }
       do {
         while let message = try socket.message() {
-          self.condition.lock()
-          if self.stopped || self.messages.count >= 8
-            || self.queuedBytes > RouterLimits.requestBytes - message.count
-          {
-            self.condition.unlock()
-            break
-          }
-          self.messages.append(message)
-          self.queuedBytes += message.count
-          self.condition.signal()
-          self.condition.unlock()
+          if !self.enqueue(message) { break }
         }
       } catch {}
     }
+  }
+
+  func enqueue(_ message: Data) -> Bool {
+    condition.lock()
+    defer { condition.unlock() }
+    guard !stopped, messages.count < 8, message.count <= RouterLimits.requestBytes,
+      queuedBytes <= RouterLimits.requestBytes - message.count
+    else { return false }
+    messages.append(message)
+    queuedBytes += message.count
+    condition.signal()
+    return true
   }
 
   func start(_ socket: RouterSocket, request: Data) {
