@@ -113,7 +113,12 @@ jobs:
       - name: Test the app
         if: ${{ inputs.app }}
         timeout-minutes: 5
-        run: swift test --package-path app --jobs 2 --verbose
+        run: swift test --package-path app --jobs 2 --verbose --skip RouterMemoryTests
+
+      - name: Test router memory and large histories
+        if: ${{ inputs.app }}
+        timeout-minutes: 5
+        run: swift test --package-path app --jobs 2 --verbose --filter RouterMemoryTests
 
       - name: Fetch the pinned official ChatGPT app for routing verification
         if: ${{ inputs.app }}

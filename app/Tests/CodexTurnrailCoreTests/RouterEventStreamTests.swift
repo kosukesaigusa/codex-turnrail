@@ -24,6 +24,8 @@ struct RouterEventStreamTests {
 
   @Test
   func httpRequestsRequireCanonicalIdentityAndShareWebSocketDeliveryIdentity() throws {
+    let root = try RouterTestDirectory()
+    let ledger = try RouterLedger(root: root.url)
     let metadata = try RouterJSON.string([
       "thread_id": "thread", "turn_id": "turn", "request_kind": "turn",
     ])
@@ -37,8 +39,11 @@ struct RouterEventStreamTests {
     var ws = converted
     ws.removeValue(forKey: "stream")
     #expect(
-      try RouterRequest.fingerprint(ws, input: [], turn: "thread/turn")
-        == RouterRequest.fingerprint(converted, input: [], turn: "thread/turn"))
+      try RouterRequest.fingerprint(ws, thread: "thread", ledger: ledger, turn: "thread/turn")
+        .fingerprint
+        == RouterRequest.fingerprint(
+          converted, thread: "thread", ledger: ledger, turn: "thread/turn"
+        ).fingerprint)
     for headers in [["x-codex-turn-metadata": "{}"], ["content-encoding": "zstd"]] {
       #expect(throws: (any Error).self) {
         try RouterModelStream.httpBody(RouterJSON.data(body), headers: headers)

@@ -45,7 +45,7 @@ final class RouterSocket: @unchecked Sendable {
   }
 
   func read(_ count: Int) throws -> Data {
-    guard count >= 0, count <= 64 * 1024 * 1024 else {
+    guard count >= 0, count <= RouterLimits.requestBytes else {
       throw RouterFailure("Unsupported socket message size.")
     }
     var data = Data(count: count)
@@ -164,22 +164,27 @@ final class RouterSocket: @unchecked Sendable {
         length = try read(8).reduce(0) { ($0 << 8) | UInt64($1) }
         guard length >= 65536 else { throw RouterFailure("Noncanonical WebSocket length.") }
       }
-      guard length <= 64 * 1024 * 1024, UInt64(aggregate.count) + length <= 64 * 1024 * 1024 else {
+      guard length <= UInt64(RouterLimits.requestBytes),
+        UInt64(aggregate.count) + length <= UInt64(RouterLimits.requestBytes)
+      else {
         throw RouterFailure("WebSocket message exceeds the supported size.")
       }
       if opcode >= 8 {
         guard final, length <= 125 else { throw RouterFailure("Invalid WebSocket control frame.") }
       }
       let mask = [UInt8](try read(4))
-      var payload = [UInt8](try read(Int(length)))
-      for index in payload.indices { payload[index] ^= mask[index % 4] }
+      var payload = try read(Int(length))
+      payload.withUnsafeMutableBytes { buffer in
+        guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+        for index in 0..<buffer.count { bytes[index] ^= mask[index % 4] }
+      }
       switch opcode {
       case 8:
         guard payload.count != 1 else { throw RouterFailure("Invalid WebSocket close frame.") }
-        try frame(Data(payload), opcode: 8)
+        try frame(payload, opcode: 8)
         return nil
       case 9:
-        try frame(Data(payload), opcode: 10)
+        try frame(payload, opcode: 10)
         continue
       case 10: continue
       case 1:
@@ -191,7 +196,13 @@ final class RouterSocket: @unchecked Sendable {
         guard fragmented else { throw RouterFailure("Unexpected WebSocket continuation.") }
       default: throw RouterFailure("Only JSON text WebSocket messages are supported.")
       }
-      aggregate.append(contentsOf: payload)
+      if final && aggregate.isEmpty {
+        guard String(data: payload, encoding: .utf8) != nil else {
+          throw RouterFailure("Invalid WebSocket UTF-8.")
+        }
+        return payload
+      }
+      aggregate.append(payload)
       if final {
         guard String(data: aggregate, encoding: .utf8) != nil else {
           throw RouterFailure("Invalid WebSocket UTF-8.")

@@ -6,6 +6,278 @@ import Testing
 
 @Suite(.serialized)
 struct RouterMemoryTests {
+  @Test(.timeLimit(.minutes(3)))
+  func largeImageHistoryContinuesWithoutExpandingTheReusedConnection() throws {
+    let root = try RouterTestDirectory()
+    let accounts = try FixtureAccounts(root: root.url)
+    let upstream = try LargeHistoryUpstream(account: accounts.first.account.id)
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: accounts, connect: { _, _ in upstream },
+      reportFailure: { Issue.record(RouterFailure($0)) })
+    try runtime.ledger.bind("large-history/turn", account: accounts.first.account.id)
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 9 * 1024 * 1024)
+      let input = (0..<8).map {
+        ["type": "custom_tool_call_output", "output": "data:image/png;base64,\($0)" + image]
+      }
+      try runtime.ledger.saveHistory(
+        id: "large-history-previous",
+        value: [
+          "thread": "large-history", "input": input, "output": [[String: Any]](),
+          "account": accounts.first.account.id.uuidString.lowercased(),
+          "generation": upstream.generation,
+        ])
+    }
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryClient(runtime)
+    defer { client.close() }
+    let body: [String: Any] = [
+      "type": "response.create", "model": "gpt-5.6-luna",
+      "previous_response_id": "large-history-previous",
+      "input": [["type": "message", "content": "Continue compaction"]],
+      "client_metadata": [
+        "x-codex-turn-metadata": try RouterJSON.string([
+          "thread_id": "large-history", "turn_id": "turn", "request_kind": "compaction",
+        ])
+      ],
+    ]
+    try client.send(RouterJSON.data(body))
+    #expect(try client.receive()["type"] as? String == "response.created")
+    #expect(try client.receive()["type"] as? String == "response.completed")
+    #expect(upstream.sentPrevious == "large-history-previous")
+    #expect(upstream.sentInputCount == 1)
+
+    // A different account or connection must still receive the complete history.
+    try autoreleasepool {
+      let (input, previous) = try RouterRequest.expanded(
+        body, thread: "large-history", ledger: runtime.ledger)
+      #expect(input.count == 9)
+      let switched = RouterRequest.payload(
+        body, input: input, previous: previous, account: UUID(), generation: "new-connection")
+      #expect(switched["previous_response_id"] == nil)
+      #expect((switched["input"] as? [[String: Any]])?.count == 9)
+    }
+  }
+
+  @Test(.timeLimit(.minutes(3)))
+  func largeImageHistoryIsRestoredAfterTheConnectionChanges() throws {
+    let root = try RouterTestDirectory()
+    let accounts = try FixtureAccounts(root: root.url)
+    let upstream = try LargeHistoryUpstream(account: accounts.first.account.id)
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: accounts, connect: { _, _ in upstream },
+      reportFailure: { Issue.record(RouterFailure($0)) })
+    try runtime.ledger.bind("large-reconnect/turn", account: accounts.first.account.id)
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 9 * 1024 * 1024)
+      let input = (0..<8).map {
+        ["type": "custom_tool_call_output", "output": "data:image/png;base64,\($0)" + image]
+      }
+      try runtime.ledger.saveHistory(
+        id: "large-reconnect-previous",
+        value: [
+          "thread": "large-reconnect", "input": input, "output": [[String: Any]](),
+          "account": accounts.first.account.id.uuidString.lowercased(), "generation": "expired",
+        ])
+    }
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryClient(runtime)
+    defer { client.close() }
+    let body: [String: Any] = [
+      "type": "response.create", "model": "gpt-5.6-luna",
+      "previous_response_id": "large-reconnect-previous",
+      "input": [["type": "message", "content": "Continue compaction"]],
+      "client_metadata": [
+        "x-codex-turn-metadata": try RouterJSON.string([
+          "thread_id": "large-reconnect", "turn_id": "turn", "request_kind": "compaction",
+        ])
+      ],
+    ]
+    try client.send(RouterJSON.data(body))
+    #expect(try client.receive()["type"] as? String == "response.created")
+    #expect(try client.receive()["type"] as? String == "response.completed")
+    #expect(upstream.sentPrevious == nil)
+    #expect(upstream.sentInputCount == 9)
+  }
+
+  @Test(.timeLimit(.minutes(3)), arguments: [true, false])
+  func historyBeyondReconstructionLimitRequiresTheOriginalConnection(reused: Bool) throws {
+    let root = try RouterTestDirectory()
+    let accounts = try FixtureAccounts(root: root.url)
+    let upstream = try LargeHistoryUpstream(account: accounts.first.account.id)
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: accounts, connect: { _, _ in upstream })
+    try runtime.ledger.bind("bounded-history/turn", account: accounts.first.account.id)
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 8 * 1024 * 1024)
+      let item = ["type": "custom_tool_call_output", "output": "data:image/png;base64," + image]
+      try runtime.ledger.saveHistory(
+        id: "bounded-history-previous",
+        value: [
+          "thread": "bounded-history", "input": Array(repeating: item, count: 17),
+          "output": [[String: Any]](), "account": accounts.first.account.id.uuidString.lowercased(),
+          "generation": reused ? upstream.generation : "expired",
+        ])
+    }
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryClient(runtime)
+    defer { client.close() }
+    try client.send(
+      RouterJSON.data([
+        "type": "response.create", "model": "gpt-5.6-luna",
+        "previous_response_id": "bounded-history-previous",
+        "input": [["type": "message", "content": "Continue"]],
+        "client_metadata": [
+          "x-codex-turn-metadata": try RouterJSON.string([
+            "thread_id": "bounded-history", "turn_id": "turn", "request_kind": "compaction",
+          ])
+        ],
+      ]))
+    let event = try client.receive()
+    if reused {
+      #expect(event["type"] as? String == "response.created")
+      #expect(try client.receive()["type"] as? String == "response.completed")
+      #expect(upstream.sentPrevious == "bounded-history-previous")
+    } else {
+      #expect(event["type"] as? String == "error")
+      let error = try RouterJSON.map(event, "error")
+      #expect(try RouterJSON.text(error, "message").contains("128 MiB reconstruction limit"))
+      #expect(upstream.sentInputCount == 0)
+    }
+  }
+
+  @Test(.timeLimit(.minutes(3)))
+  func repeatedLargeHistoryFingerprintsReleaseTemporaryItems() throws {
+    let root = try RouterTestDirectory()
+    let ledger = try RouterLedger(root: root.url)
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 8 * 1024 * 1024)
+      let item = ["type": "custom_tool_call_output", "output": "data:image/png;base64," + image]
+      try ledger.saveHistory(
+        id: "large-fingerprint-previous",
+        value: [
+          "thread": "large-fingerprint", "input": Array(repeating: item, count: 9),
+          "output": [[String: Any]](),
+        ])
+    }
+    let body: [String: Any] = [
+      "type": "response.create", "previous_response_id": "large-fingerprint-previous",
+      "input": [["type": "message", "content": "Continue"]],
+    ]
+    try autoreleasepool {
+      let before = try footprint()
+      var first: String?
+      for iteration in 1...8 {
+        let identity = try RouterRequest.fingerprint(
+          body, thread: "large-fingerprint", ledger: ledger, turn: "large-fingerprint/turn")
+        if let first {
+          #expect(identity.fingerprint == first)
+        } else {
+          first = identity.fingerprint
+        }
+        #expect(identity.expandedInputBytes > 64 * 1024 * 1024)
+        if iteration % 4 == 0 {
+          try requireBoundedGrowth(
+            before, label: "large history fingerprints", iteration: iteration)
+        }
+      }
+    }
+  }
+
+  @Test(.timeLimit(.minutes(3)))
+  func largeHTTPCompactionRequestReachesTheBoundAccount() throws {
+    let root = try RouterTestDirectory()
+    let accounts = try FixtureAccounts(root: root.url)
+    let upstream = try LargeHistoryUpstream(account: accounts.first.account.id)
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: accounts,
+      connect: { _, _ in fatalError("This test uses HTTP.") },
+      connectHTTP: { _, _ in upstream },
+      reportFailure: { Issue.record(RouterFailure($0)) })
+    try runtime.ledger.bind("large-http/turn", account: accounts.first.account.id)
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryHTTPClient(runtime)
+    defer { client.close() }
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 10 * 1024 * 1024)
+      let body: [String: Any] = [
+        "model": "gpt-5.6-luna", "stream": true,
+        "input": (0..<7).map {
+          ["type": "custom_tool_call_output", "output": "data:image/png;base64,\($0)" + image]
+        },
+        "client_metadata": [
+          "x-codex-turn-metadata": try RouterJSON.string([
+            "thread_id": "large-http", "turn_id": "turn", "request_kind": "compaction",
+          ])
+        ],
+      ]
+      let data = try RouterJSON.data(body)
+      #expect(data.count > 64 * 1024 * 1024)
+      try client.send(data)
+    }
+    #expect(try client.headers().hasPrefix("HTTP/1.1 200 "))
+    #expect(try client.event()["type"] as? String == "response.created")
+    #expect(try client.event()["type"] as? String == "response.completed")
+    #expect(upstream.sentInputCount == 7)
+  }
+
+  @Test(.timeLimit(.minutes(3)))
+  func largeWebSocketCompactionRequestReachesTheBoundAccount() throws {
+    let root = try RouterTestDirectory()
+    let accounts = try FixtureAccounts(root: root.url)
+    let upstream = try LargeHistoryUpstream(account: accounts.first.account.id)
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: accounts, connect: { _, _ in upstream },
+      reportFailure: { Issue.record(RouterFailure($0)) })
+    try runtime.ledger.bind("large-websocket/turn", account: accounts.first.account.id)
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryClient(runtime)
+    defer { client.close() }
+    try autoreleasepool {
+      let image = String(repeating: "a", count: 10 * 1024 * 1024)
+      let body: [String: Any] = [
+        "type": "response.create", "model": "gpt-5.6-luna",
+        "input": (0..<7).map {
+          ["type": "custom_tool_call_output", "output": "data:image/png;base64,\($0)" + image]
+        },
+        "client_metadata": [
+          "x-codex-turn-metadata": try RouterJSON.string([
+            "thread_id": "large-websocket", "turn_id": "turn", "request_kind": "compaction",
+          ])
+        ],
+      ]
+      let data = try RouterJSON.data(body)
+      #expect(data.count > 64 * 1024 * 1024)
+      try client.send(data)
+    }
+    #expect(try client.receive()["type"] as? String == "response.created")
+    #expect(try client.receive()["type"] as? String == "response.completed")
+    #expect(upstream.sentInputCount == 7)
+  }
+
+  @Test
+  func oversizedHTTPRequestExplainsTheLocalLimit() throws {
+    let root = try RouterTestDirectory()
+    let runtime = try RouterRuntime(
+      root: root.url, accounts: FixtureAccounts(root: root.url),
+      connect: { _, _ in fatalError("An oversized request must not reach the model.") })
+    runtime.start()
+    defer { runtime.stop() }
+    let client = try MemoryHTTPClient(runtime)
+    defer { client.close() }
+    try client.sendHeader(length: RouterLimits.requestBytes + 1)
+    let headers = try client.headers()
+    #expect(headers.hasPrefix("HTTP/1.1 400 "))
+    let body = try RouterJSON.object(client.body(headers: headers))
+    let error = try RouterJSON.map(body, "error")
+    #expect(try RouterJSON.text(error, "message").contains("128 MiB"))
+  }
+
   @Test
   func repeatedRequestsReleaseTemporaryDataWithoutClosingTheConnection() throws {
     let root = try RouterTestDirectory()
@@ -146,6 +418,110 @@ struct RouterMemoryTests {
   }
 }
 
+private final class LargeHistoryUpstream: RouterUpstream, @unchecked Sendable {
+  let generation = "large-history-connection"
+  let accountID: UUID
+  private let lock = NSLock()
+  private let events: [Data]
+  private var cursor = 0
+  private var previous: String?
+  private var inputCount = 0
+
+  init(account: UUID) throws {
+    accountID = account
+    events = try [
+      RouterJSON.data(["type": "response.created", "response": ["id": "large-history-next"]]),
+      RouterJSON.data(["type": "response.completed", "response": ["id": "large-history-next"]]),
+    ]
+  }
+
+  var sentPrevious: String? { lock.withLock { previous } }
+  var sentInputCount: Int { lock.withLock { inputCount } }
+  func checkConnection() throws {}
+  func send(_ data: Data) throws {
+    let body = try RouterJSON.object(data)
+    let count = try RouterJSON.array(body, "input").count
+    lock.withLock {
+      previous = body["previous_response_id"] as? String
+      inputCount = count
+    }
+  }
+  func receive() throws -> Data {
+    try lock.withLock {
+      guard cursor < events.count else { throw RouterFailure("No fixture event remains.") }
+      defer { cursor += 1 }
+      return events[cursor]
+    }
+  }
+  func close() {}
+}
+
+private final class MemoryHTTPClient {
+  private let socket: RouterSocket
+  private let path: String
+
+  init(_ runtime: RouterRuntime) throws {
+    let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw RouterFailure("Could not create the HTTP fixture socket.") }
+    socket = RouterSocket(descriptor)
+    path = "/\(runtime.secret)/v1/responses"
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = runtime.listener.port.bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let status = withUnsafePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard status == 0 else { throw RouterFailure("Could not connect to the HTTP fixture router.") }
+  }
+
+  func sendHeader(length: Int) throws {
+    try socket.write(
+      Data("POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(length)\r\n\r\n".utf8))
+  }
+
+  func send(_ data: Data) throws {
+    try sendHeader(length: data.count)
+    try socket.write(data)
+  }
+
+  func headers() throws -> String {
+    var data = Data()
+    while !data.suffix(4).elementsEqual([13, 10, 13, 10]) {
+      data.append(try socket.read(1))
+      guard data.count <= 8192 else { throw RouterFailure("Invalid fixture HTTP headers.") }
+    }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  func event() throws -> [String: Any] {
+    var data = Data()
+    while !data.suffix(2).elementsEqual([10, 10]) {
+      data.append(try socket.read(1))
+      guard data.count <= 8192 else { throw RouterFailure("Invalid fixture SSE event.") }
+    }
+    guard data.starts(with: Data("data: ".utf8)) else {
+      throw RouterFailure("Missing fixture SSE data.")
+    }
+    return try RouterJSON.object(data.dropFirst(6).dropLast(2))
+  }
+
+  func body(headers: String) throws -> Data {
+    guard
+      let line = headers.components(separatedBy: "\r\n").first(where: {
+        $0.hasPrefix("Content-Length: ")
+      }), let count = Int(line.dropFirst("Content-Length: ".count))
+    else {
+      throw RouterFailure("Missing fixture HTTP content length.")
+    }
+    return try socket.read(count)
+  }
+  func close() { socket.close() }
+}
+
 private final class MemoryClient {
   private let socket: RouterSocket
 
@@ -193,8 +569,18 @@ private final class MemoryClient {
       }
       let mask: [UInt8] = [1, 2, 3, 4]
       frame.append(contentsOf: mask)
-      frame.append(contentsOf: data.enumerated().map { $0.element ^ mask[$0.offset % 4] })
       try socket.write(frame)
+      var offset = 0
+      while offset < data.count {
+        let end = min(offset + 1024 * 1024, data.count)
+        var chunk = data.subdata(in: offset..<end)
+        chunk.withUnsafeMutableBytes { buffer in
+          guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+          for index in 0..<buffer.count { bytes[index] ^= mask[(offset + index) % 4] }
+        }
+        try socket.write(chunk)
+        offset = end
+      }
     }
   }
 

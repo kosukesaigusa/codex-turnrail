@@ -241,8 +241,9 @@ final class RouterRuntime: @unchecked Sendable {
         messages.start(socket)
       } else {
         guard let raw = request.headers["content-length"], let size = Int(raw),
-          (1...64 * 1024 * 1024).contains(size)
+          size > 0
         else { throw RouterFailure("Invalid inference request size.") }
+        guard size <= RouterLimits.requestBytes else { throw RouterRequestTooLarge() }
         let body = try RouterModelStream.httpBody(socket.read(size), headers: request.headers)
         stream = RouterModelStream(socket: socket, transport: .http)
         try stream.start()
@@ -252,8 +253,12 @@ final class RouterRuntime: @unchecked Sendable {
     } catch {
       reportFailure("Local request: " + error.localizedDescription)
       // Never print HTTP headers, request bodies, or upstream errors containing credentials.
+      let message =
+        error is RouterRequestTooLarge
+        ? "The local model request exceeds Turnrail's \(RouterLimits.requestBytes / (1024 * 1024)) MiB limit."
+        : "Turnrail rejected an invalid local request."
       try? socket.reply(
-        status: 400, body: ["error": ["message": "Turnrail rejected an invalid local request."]])
+        status: 400, body: ["error": ["message": message]])
     }
   }
 
@@ -308,10 +313,14 @@ final class RouterRuntime: @unchecked Sendable {
         let body = try RouterJSON.object(raw)
         let metadata = try RouterRequest.metadata(body)
         let thread = try RouterJSON.text(metadata, "thread_id")
-        let (input, previous) = try RouterRequest.expanded(body, thread: thread, ledger: ledger)
         if metadata["request_kind"] as? String == "prewarm" {
           guard body["generate"] as? Bool == false else {
             throw RouterFailure("Prewarm cannot perform inference.")
+          }
+          _ = try RouterJSON.array(body, "input")
+          if body["previous_response_id"] != nil && !(body["previous_response_id"] is NSNull) {
+            _ = try ledger.visitHistory(
+              RouterJSON.text(body, "previous_response_id"), thread: thread, visit: { _ in })
           }
           let id = "turnrail-prewarm-" + UUID().uuidString
           try ledger.saveHistory(
@@ -329,6 +338,9 @@ final class RouterRuntime: @unchecked Sendable {
         }
         try bindAdmittedTurn(metadata)
         let (key, accountID) = try RouterRequest.binding(metadata, ledger: ledger)
+        let identity = try RouterRequest.fingerprint(
+          body, thread: thread, ledger: ledger, turn: key)
+        let previous = identity.previous
         currentTurn = key
         let account = try accounts.bound(accountID)
         try RouterModelCatalog.validate(body, catalog: account.models)
@@ -337,12 +349,23 @@ final class RouterRuntime: @unchecked Sendable {
           transport: downstream.transport)
         let reused = upstream?.generation == connection.generation
         upstream = connection
-        let fingerprint = try RouterRequest.fingerprint(body, input: input, turn: key)
+        let input: [[String: Any]]
+        if let previous,
+          previous["account"] as? String != accountID.uuidString.lowercased()
+            || previous["generation"] as? String != connection.generation
+        {
+          guard identity.expandedInputBytes <= RouterLimits.reconstructedHistoryBytes else {
+            throw RouterFailure(RouterLimits.reconstructionMessage)
+          }
+          input = try RouterRequest.expanded(body, thread: thread, ledger: ledger).0
+        } else {
+          input = try RouterJSON.array(body, "input")
+        }
         let payload = RouterRequest.payload(
           body, input: input, previous: previous, account: accountID,
           generation: connection.generation)
-        try ledger.begin(fingerprint, turn: key)
-        submitted = fingerprint
+        try ledger.begin(identity.fingerprint, turn: key)
+        submitted = identity.fingerprint
         guard
           let kind = RouterTransportObservation.Kind(
             rawValue: try RouterJSON.text(metadata, "request_kind"))
@@ -370,7 +393,7 @@ final class RouterRuntime: @unchecked Sendable {
             history["generation"] = connection.generation
             // Commit history before acknowledging completion to the Engine.
             try ledger.complete(
-              fingerprint, turn: key, response: RouterJSON.text(response, "id"),
+              identity.fingerprint, turn: key, response: RouterJSON.text(response, "id"),
               history: history)
           }
           do {
@@ -378,7 +401,7 @@ final class RouterRuntime: @unchecked Sendable {
           } catch {
             // The Engine can leave after an item while further events are already buffered.
             // A failed delivery abandons this inference; it never authorizes a replay.
-            try ledger.cancel(fingerprint, turn: key)
+            try ledger.cancel(identity.fingerprint, turn: key)
             reportFailure("Engine response delivery ended: " + error.localizedDescription)
             return
           }
