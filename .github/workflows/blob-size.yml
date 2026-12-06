@@ -10,7 +10,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: openai/fence@63c516e78543f3d8d6088ebad6475a39920863bd # v0.10.2
+      - uses: openai/fence@335c2835cfd55afee99073eb76f638beff7613ec # v0.14.1
         with:
           mode: audit
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
