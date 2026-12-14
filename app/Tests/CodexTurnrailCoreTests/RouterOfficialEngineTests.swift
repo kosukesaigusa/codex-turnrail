@@ -142,7 +142,7 @@ struct RouterOfficialEngineTests {
       "analytics.enabled=false",
       "features.code_mode=true", "features.code_mode_host=true", "features.code_mode_only=true",
       "features.shell_tool=true", "approval_policy=\"never\"", "sandbox_mode=\"read-only\"",
-      "web_search=\"disabled\"",
+      "web_search=\"live\"",
     ]
     let overrides = try runtime.configuration(
       engine: engine, home: home, executable: URL(filePath: routerPath))
