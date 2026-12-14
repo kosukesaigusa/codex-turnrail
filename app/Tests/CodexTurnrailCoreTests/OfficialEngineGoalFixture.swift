@@ -30,7 +30,7 @@ enum OfficialEngineGoalFixture {
     let beforeGoalHooks = try Data(contentsOf: userHookMarker)
     provider.choose(provider.second.account.id)
     for status in ["paused", "complete"] {
-      backend.setTool("text(await tools.update_goal({status: \"\(status)\"}));")
+      backend.setTool("text(await tools.goals__update_goal({status: \"\(status)\"}));")
       var params: [String: Any] = ["threadId": thread, "status": "active"]
       if status == "paused" {
         params["objective"] = "Exercise an isolated Goal continuation, pause it, then resume it."
