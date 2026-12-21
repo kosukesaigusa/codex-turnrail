@@ -39,9 +39,11 @@ final class RouterTurnAdmissionTracker: @unchecked Sendable {
     case .interruptedResume:
       guard params["toolOutput"] == nil || params["toolOutput"] is NSNull else { return nil }
     case .scheduledHeartbeat, .immediateHeartbeat, .scheduledAutomation, .immediateAutomation:
-      guard let output = params["toolOutput"] as? [String: Any],
-        output["name"] as? String == "automation_update",
-        output["namespace"] as? String == "codex_app"
+      guard params["toolOutput"] == nil || params["toolOutput"] is NSNull,
+        let context = params["additionalContext"] as? [String: Any],
+        let run = context["automation_run"] as? [String: Any],
+        run["kind"] as? String == "untrusted", run["name"] as? String == "automation_run",
+        let value = run["value"] as? String, !value.isEmpty
       else { return nil }
     case .appToolCreateThread, .appToolSendMessage:
       let expected = trigger == .appToolCreateThread ? "create_thread" : "send_message_to_thread"
