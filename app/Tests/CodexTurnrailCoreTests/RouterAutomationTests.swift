@@ -8,6 +8,11 @@ struct RouterAutomationTests {
     .scheduledHeartbeat, .immediateHeartbeat, .scheduledAutomation, .immediateAutomation,
   ]
 
+  private let context = [
+    "automation_run": ["kind": "untrusted", "name": "automation_run", "value": "Run"],
+    "heartbeat_instructions": ["kind": "application", "value": "Check the task."],
+  ]
+
   @Test
   func automationBindsTheConfirmedTurnToTheCurrentFolderSelection() throws {
     for trigger in triggers {
@@ -37,19 +42,34 @@ struct RouterAutomationTests {
     defer { runtime.stop() }
     try load(runtime, cwd: root.url.path)
     let trigger = RouterAdmittedTurnTrigger.scheduledHeartbeat
-    let outputs: [Any] = [
-      NSNull(),
-      ["name": "other", "namespace": "codex_app", "output": "x"],
-      ["name": "automation_update", "namespace": "other", "output": "x"],
+    let invalid: [[String: Any]] = [
+      [:],
+      ["toolOutput": ["name": "automation_update", "namespace": "codex_app", "output": "Run"]],
+      ["additionalContext": context, "toolOutput": ["name": "other"]],
+      ["additionalContext": ["other": try #require(context["automation_run"])]],
+      ["additionalContext": ["automation_run": NSNull()]],
+      [
+        "additionalContext": [
+          "automation_run": ["kind": "application", "name": "automation_run", "value": "Run"]
+        ]
+      ],
+      [
+        "additionalContext": [
+          "automation_run": ["kind": "untrusted", "name": "other", "value": "Run"]
+        ]
+      ],
+      [
+        "additionalContext": [
+          "automation_run": ["kind": "untrusted", "name": "automation_run", "value": ""]
+        ]
+      ],
     ]
-    for output in outputs {
-      try runtime.observeRequest([
-        "id": "unrelated", "method": "turn/start",
-        "params": [
-          "threadId": "thread", "turnTrigger": trigger.rawValue, "input": [Any](),
-          "toolOutput": output,
-        ],
-      ])
+    for fields in invalid {
+      var params = fields
+      params["threadId"] = "thread"
+      params["turnTrigger"] = trigger.rawValue
+      params["input"] = [Any]()
+      try runtime.observeRequest(["id": "unrelated", "method": "turn/start", "params": params])
       try runtime.observeResponse(["id": "unrelated", "result": ["turn": ["id": "turn"]]])
       #expect(throws: (any Error).self) {
         try runtime.bindAdmittedTurn(request(trigger: trigger, turn: "turn"))
@@ -83,7 +103,7 @@ struct RouterAutomationTests {
       "params": [
         "threadId": "thread", "turnTrigger": "automation_heartbeat_scheduled",
         "input": [Any](), "cwd": root.url.path,
-        "toolOutput": ["name": "automation_update", "namespace": "codex_app", "output": "Run"],
+        "additionalContext": context,
       ],
     ])
     try acknowledge(runtime, turn: "turn")
@@ -102,7 +122,7 @@ struct RouterAutomationTests {
       "id": "text", "method": "turn/start",
       "params": [
         "threadId": "thread", "turnTrigger": "automation_heartbeat_scheduled",
-        "input": [["type": "text", "text": "Scheduled input"]],
+        "input": [["type": "text", "text": "Scheduled input"]], "additionalContext": context,
       ],
     ])
     try runtime.observeResponse(["id": "text", "result": ["turn": ["id": "turn"]]])
@@ -235,7 +255,7 @@ struct RouterAutomationTests {
       "id": "automation", "method": "turn/start",
       "params": [
         "threadId": "thread", "turnTrigger": trigger.rawValue, "input": [Any](),
-        "toolOutput": ["name": "automation_update", "namespace": "codex_app", "output": "Run"],
+        "additionalContext": context,
       ],
     ])
   }

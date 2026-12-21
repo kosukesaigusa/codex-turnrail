@@ -135,9 +135,11 @@ struct RouterEngineBridgeOfficialTests {
         "automation-\(index)", "turn/start",
         [
           "threadId": thread, "turnTrigger": trigger, "input": [Any](),
-          "toolOutput": [
-            "name": "automation_update", "namespace": "codex_app",
-            "output": "Use Code Mode for this scheduled follow-up.",
+          "additionalContext": [
+            "automation_run": [
+              "kind": "untrusted", "name": "automation_run",
+              "value": "Use Code Mode for this scheduled follow-up.",
+            ]
           ],
         ])
       let turn = try RouterJSON.text(RouterJSON.map(started, "turn"), "id")
@@ -151,7 +153,9 @@ struct RouterEngineBridgeOfficialTests {
         try calls.allSatisfy {
           try RouterRequest.metadata($0.body.value)["turn_trigger"] as? String == trigger
         })
-      #expect(try RouterJSON.string(calls[0].body.value).contains("automation_update"))
+      #expect(
+        try RouterJSON.string(calls[0].body.value).contains(
+          "Use Code Mode for this scheduled follow-up."))
       #expect(try runtime.ledger.bound(thread + "/" + turn) == accounts.second.account.id)
     }
 
