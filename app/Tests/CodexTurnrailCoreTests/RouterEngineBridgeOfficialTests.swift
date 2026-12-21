@@ -131,6 +131,7 @@ struct RouterEngineBridgeOfficialTests {
     ].enumerated() {
       accounts.choose(accounts.second.account.id)
       backend.onNextRequest { accounts.choose(accounts.first.account.id) }
+      let prompt = "Use Code Mode for scheduled follow-up \(index)."
       let started = try client.request(
         "automation-\(index)", "turn/start",
         [
@@ -138,7 +139,7 @@ struct RouterEngineBridgeOfficialTests {
           "additionalContext": [
             "automation_run": [
               "kind": "untrusted", "name": "automation_run",
-              "value": "Use Code Mode for this scheduled follow-up.",
+              "value": prompt,
             ]
           ],
         ])
@@ -153,9 +154,7 @@ struct RouterEngineBridgeOfficialTests {
         try calls.allSatisfy {
           try RouterRequest.metadata($0.body.value)["turn_trigger"] as? String == trigger
         })
-      #expect(
-        try RouterJSON.string(calls[0].body.value).contains(
-          "Use Code Mode for this scheduled follow-up."))
+      #expect(try RouterJSON.string(calls[0].body.value).contains(prompt), "\(trigger)")
       #expect(try runtime.ledger.bound(thread + "/" + turn) == accounts.second.account.id)
     }
 
