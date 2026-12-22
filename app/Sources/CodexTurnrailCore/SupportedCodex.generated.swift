@@ -3,8 +3,8 @@
 extension CodexCompatibilityContract {
   public static let reference = CodexCompatibilityContract(
     bundleIdentifier: "com.openai.codex",
-    appVersion: "26.1215.41732",
-    appBuild: "45005",
-    cliVersion: "codex-cli 0.179.0-alpha.5.1"
+    appVersion: "26.1215.61830",
+    appBuild: "46709",
+    cliVersion: "codex-cli 0.179.0"
   )
 }
