@@ -4,14 +4,12 @@ import Foundation
 /// Serializes account bindings and delivery decisions before network side effects.
 final class RouterLedger: @unchecked Sendable {
   private let lock = NSRecursiveLock()
-  private let file: URL
   private let messagesDirectory: URL
-  private var state: [String: Any]
+  private let store: RouterLedgerStore
   private let ownerLock: Int32
 
   init(root: URL) throws {
     try RouterJSON.privateDirectory(root)
-    file = root.appending(path: "ledger.json")
     messagesDirectory = root.appending(path: "messages")
     try RouterJSON.privateDirectory(messagesDirectory)
     let lockPath = root.appending(path: "owner.lock")
@@ -21,29 +19,7 @@ final class RouterLedger: @unchecked Sendable {
       throw RouterFailure("Another Turnrail routing process is running.")
     }
     do {
-      if FileManager.default.fileExists(atPath: file.path) {
-        state = try RouterJSON.object(Data(contentsOf: file))
-        guard state["schemaVersion"] as? Int == 1 else {
-          throw RouterFailure("Unsupported routing ledger schema.")
-        }
-        for key in ["bindings", "titles", "completed", "history", "requests", "failed"] {
-          _ = try RouterJSON.map(state, key)
-        }
-        var failed = try RouterJSON.map(state, "failed")
-        for case let request as [String: Any] in try RouterJSON.map(state, "requests").values {
-          if ["forwarding", "retrying"].contains(request["state"] as? String) {
-            failed[try RouterJSON.text(request, "turn")] = true
-          }
-        }
-        state["failed"] = failed
-      } else {
-        state = [
-          "schemaVersion": 1, "bindings": [String: Any](), "titles": [String: Any](),
-          "completed": [String: Any](), "history": [String: Any](), "requests": [String: Any](),
-          "failed": [String: Any](),
-        ]
-      }
-      try persist()
+      store = try RouterLedgerStore.openLedger(root: root)
     } catch {
       flock(ownerLock, LOCK_UN)
       close(ownerLock)
@@ -65,11 +41,11 @@ final class RouterLedger: @unchecked Sendable {
 
   func bound(_ key: String) throws -> UUID? {
     try lock.withLock {
-      if try RouterJSON.map(state, "failed")[key] != nil {
+      if try store.get("failed", key) != nil {
         throw RouterFailure(
           "This turn stopped after an uncertain or failed request. Start a new turn.")
       }
-      guard let value = try RouterJSON.map(state, "bindings")[key] else { return nil }
+      guard let value = try store.get("bindings", key) else { return nil }
       guard let text = value as? String, let id = UUID(uuidString: text) else {
         throw RouterFailure("Invalid saved account binding.")
       }
@@ -85,28 +61,26 @@ final class RouterLedger: @unchecked Sendable {
         }
         return
       }
-      try put("bindings", key, account.uuidString.lowercased())
-      try persist()
+      try store.put("bindings", key, account.uuidString.lowercased())
     }
   }
 
   func registerTitle(thread: String, cwd: String, account: UUID) throws {
     try lock.withLock {
       let entry: [String: Any] = ["cwd": cwd, "account": account.uuidString.lowercased()]
-      if let current = try RouterJSON.map(state, "titles")[thread] {
+      if let current = try store.get("titles", thread) {
         guard try RouterJSON.data(current) == RouterJSON.data(entry) else {
           throw RouterFailure("A title task cannot change routing context.")
         }
       } else {
-        try put("titles", thread, entry)
-        try persist()
+        try store.put("titles", thread, entry)
       }
     }
   }
 
   func title(_ thread: String) throws -> UUID? {
     try lock.withLock {
-      guard let entry = try RouterJSON.map(state, "titles")[thread] as? [String: Any] else {
+      guard let entry = try store.get("titles", thread) as? [String: Any] else {
         return nil
       }
       guard let id = UUID(uuidString: try RouterJSON.text(entry, "account")) else {
@@ -118,7 +92,7 @@ final class RouterLedger: @unchecked Sendable {
 
   func completedAccount(_ thread: String) throws -> UUID {
     try lock.withLock {
-      guard let text = try RouterJSON.map(state, "completed")[thread] as? String,
+      guard let text = try store.get("completed", thread) as? String,
         let id = UUID(uuidString: text)
       else {
         throw RouterFailure("An automatic request requires a completed turn binding.")
@@ -133,8 +107,7 @@ final class RouterLedger: @unchecked Sendable {
       guard let account = try bound(key) else {
         throw RouterFailure("Cannot finish an unbound turn.")
       }
-      try put("completed", thread, account.uuidString.lowercased())
-      try persist()
+      try store.put("completed", thread, account.uuidString.lowercased())
     }
   }
 
@@ -181,13 +154,13 @@ final class RouterLedger: @unchecked Sendable {
   }
 
   private func historyChain(_ id: String, thread: String) throws -> [[String: Any]] {
-    let histories = try RouterJSON.map(state, "history")
     var cursor: String? = id
     var visited = Set<String>()
     var chain: [[String: Any]] = []
     while let current = cursor {
       guard visited.insert(current).inserted, visited.count <= 100000,
-        let record = histories[current] as? [String: Any], record["thread"] as? String == thread
+        let record = try store.get("history", current) as? [String: Any],
+        record["thread"] as? String == thread
       else {
         throw RouterFailure(
           "The previous response is unknown, corrupt, or belongs to another task.")
@@ -205,7 +178,6 @@ final class RouterLedger: @unchecked Sendable {
   func saveHistory(id: String, value: [String: Any]) throws {
     try lock.withLock {
       try storeHistory(id, value: value)
-      try persist()
     }
   }
 
@@ -215,7 +187,7 @@ final class RouterLedger: @unchecked Sendable {
         throw RouterFailure("Inference requires an immutable account binding.")
       }
       let next: String
-      if let request = try RouterJSON.map(state, "requests")[fingerprint] {
+      if let request = try store.get("requests", fingerprint) {
         guard let request = request as? [String: Any], request["turn"] as? String == turn
         else {
           throw RouterFailure("Invalid saved inference request identity.")
@@ -229,8 +201,7 @@ final class RouterLedger: @unchecked Sendable {
       } else {
         next = "forwarding"
       }
-      try put("requests", fingerprint, ["turn": turn, "state": next])
-      try persist()
+      try store.put("requests", fingerprint, ["turn": turn, "state": next])
     }
   }
 
@@ -239,7 +210,7 @@ final class RouterLedger: @unchecked Sendable {
   /// Retain whether the single connection-limit recovery allowance was already consumed.
   func interrupt(_ fingerprint: String, turn: String) throws {
     try lock.withLock {
-      guard let request = try RouterJSON.map(state, "requests")[fingerprint] as? [String: Any],
+      guard let request = try store.get("requests", fingerprint) as? [String: Any],
         request["turn"] as? String == turn
       else { throw RouterFailure("Cannot interrupt an unknown inference request.") }
       let next: String
@@ -248,8 +219,7 @@ final class RouterLedger: @unchecked Sendable {
       case "retrying": next = "interrupted_retry"
       default: throw RouterFailure("Cannot interrupt a request that is not in flight.")
       }
-      try put("requests", fingerprint, ["turn": turn, "state": next])
-      try persist()
+      try store.put("requests", fingerprint, ["turn": turn, "state": next])
     }
   }
 
@@ -258,14 +228,13 @@ final class RouterLedger: @unchecked Sendable {
   /// Its fingerprint remains terminal. The Engine may submit changed input on the same turn.
   func cancel(_ fingerprint: String, turn: String) throws {
     try lock.withLock {
-      guard let request = try RouterJSON.map(state, "requests")[fingerprint] as? [String: Any],
+      guard let request = try store.get("requests", fingerprint) as? [String: Any],
         request["turn"] as? String == turn
       else { throw RouterFailure("Cannot cancel an unknown inference request.") }
       switch request["state"] as? String {
       case "completed", "cancelled": return
       case "forwarding", "retrying":
-        try put("requests", fingerprint, ["turn": turn, "state": "cancelled"])
-        try persist()
+        try store.put("requests", fingerprint, ["turn": turn, "state": "cancelled"])
       default: throw RouterFailure("Cannot cancel a request that is not in flight.")
       }
     }
@@ -274,14 +243,13 @@ final class RouterLedger: @unchecked Sendable {
   /// Records an explicit connection expiry, permitting one Engine-owned resubmission.
   func rejectConnectionLimit(_ fingerprint: String, turn: String) throws {
     try lock.withLock {
-      guard let request = try RouterJSON.map(state, "requests")[fingerprint] as? [String: Any],
+      guard let request = try store.get("requests", fingerprint) as? [String: Any],
         request["turn"] as? String == turn, request["state"] as? String == "forwarding"
       else {
         throw RouterFailure(
           "Cannot recover this request from another WebSocket connection limit. Start a new turn.")
       }
-      try put("requests", fingerprint, ["turn": turn, "state": "connection_limited"])
-      try persist()
+      try store.put("requests", fingerprint, ["turn": turn, "state": "connection_limited"])
     }
   }
 
@@ -289,37 +257,31 @@ final class RouterLedger: @unchecked Sendable {
     throws
   {
     try lock.withLock {
-      try storeHistory(response, value: history)
-      try finish(fingerprint, turn: turn)
+      try store.transaction {
+        try storeHistory(response, value: history)
+        try finish(fingerprint, turn: turn)
+      }
     }
   }
 
   func finish(_ fingerprint: String, turn: String) throws {
     try lock.withLock {
-      guard let request = try RouterJSON.map(state, "requests")[fingerprint] as? [String: Any],
+      guard let request = try store.get("requests", fingerprint) as? [String: Any],
         request["turn"] as? String == turn,
         ["forwarding", "retrying"].contains(request["state"] as? String)
       else { throw RouterFailure("Cannot complete a request that was not submitted by this turn.") }
-      try put("requests", fingerprint, ["turn": turn, "state": "completed"])
-      try persist()
+      try store.put("requests", fingerprint, ["turn": turn, "state": "completed"])
     }
   }
 
   func fail(_ turn: String) throws {
     try lock.withLock {
-      try put("failed", turn, true)
-      try persist()
+      try store.put("failed", turn, true)
     }
   }
 
-  private func put(_ collection: String, _ key: String, _ value: Any) throws {
-    var values = try RouterJSON.map(state, collection)
-    values[key] = value
-    state[collection] = values
-  }
-
   private func storeHistory(_ id: String, value: [String: Any]) throws {
-    guard try RouterJSON.map(state, "history")[id] == nil else {
+    guard try store.get("history", id) == nil else {
       throw RouterFailure("The account reused a response identity.")
     }
     var stored = value
@@ -334,7 +296,7 @@ final class RouterLedger: @unchecked Sendable {
         return digest
       }
     }
-    try put("history", id, stored)
+    try store.put("history", id, stored)
   }
 
   private func readMessages(_ record: [String: Any], field: String, byteCount: inout Int) throws
@@ -370,9 +332,5 @@ final class RouterLedger: @unchecked Sendable {
       throw RouterFailure("Response history is corrupt.")
     }
     return data
-  }
-
-  private func persist() throws {
-    try RouterJSON.writePrivate(RouterJSON.data(state), to: file)
   }
 }
