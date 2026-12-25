@@ -348,7 +348,12 @@ struct RouterOfficialEngineTests {
     #expect(recoveredCalls.allSatisfy { $0.account == provider.first.account.id })
     #expect(backend.requests(for: failedID).count == 3)
     backend.setTool(
-      #"text(await tools.web__run({ search_query: [{ q: "turnrail synthetic search" }], response_length: "short" }));"#
+      """
+      text(await tools.web__run({ search_query: [{ q: "turnrail synthetic search" }], response_length: "short" }));
+      try {
+        text(await tools.web__run({ search_query: [{ q: "second synthetic query" }], response_length: "short" }));
+      } catch (error) { text(String(error)); }
+      """
     )
     let searchThread = try rpc.request(
       "thread/start",
@@ -372,7 +377,8 @@ struct RouterOfficialEngineTests {
     #expect(
       try searchOutputs.contains { try RouterJSON.string($0).contains("SYNTHETIC_SEARCH_RESULT") },
       "\(searchOutputDetails); \(failures.messages)")
-    try #require(searches.requests.count == 1)
+    #expect(searchOutputDetails.contains("Web search service returned HTTP 503."))
+    try #require(searches.requests.count == 2)
     let searchRequest = searches.requests[0]
     #expect(
       searchRequest.value(forHTTPHeaderField: "Authorization")
@@ -563,6 +569,7 @@ private final class FixtureSearch: @unchecked Sendable {
   func send(_ request: URLRequest) throws -> Data {
     try lock.withLock {
       received.append(request)
+      if received.count == 2 { throw RouterSearchError.service(503) }
       return try RouterJSON.data(["output": "SYNTHETIC_SEARCH_RESULT", "results": []])
     }
   }

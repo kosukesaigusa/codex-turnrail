@@ -59,7 +59,7 @@ struct RouterSearchTests {
   }
 
   @Test
-  func uncertainSearchIsNotReplayedAndANewTurnCanContinue() throws {
+  func failedSearchIsNotReplayedAndTheSameTurnCanContinue() throws {
     let root = try RouterTestDirectory()
     let accounts = SearchAccounts(root: root.url)
     let capture = SearchCapture()
@@ -68,19 +68,51 @@ struct RouterSearchTests {
     let payload = try RouterJSON.data(["id": "session", "model": "fixture"])
     try runtime.ledger.bind("task/failed", account: accounts.account.account.id)
     capture.setFailure(true)
-    for _ in 0..<2 {
-      #expect(throws: RouterFailure.self) {
-        try runtime.webSearch(payload, headers: metadata("task", "failed"))
-      }
+    #expect(throws: RouterSearchError.transport) {
+      try runtime.webSearch(payload, headers: metadata("task", "failed"))
+    }
+    #expect(try runtime.ledger.bound("task/failed") == accounts.account.account.id)
+    #expect(throws: RouterFailure.self) {
+      try runtime.webSearch(payload, headers: metadata("task", "failed"))
     }
     #expect(capture.requests.count == 1)
     capture.setFailure(false)
+    try runtime.ledger.begin("follow-up", turn: "task/failed")
+    try runtime.ledger.finish("follow-up", turn: "task/failed")
+    let changed = try RouterJSON.data(["id": "different", "model": "fixture"])
+    _ = try runtime.webSearch(changed, headers: metadata("task", "failed"))
     try runtime.ledger.bind("task/next", account: accounts.account.account.id)
     _ = try runtime.webSearch(payload, headers: metadata("task", "next"))
     #expect(throws: RouterFailure.self) {
       try runtime.webSearch(payload, headers: metadata("task", "next"))
     }
-    #expect(capture.requests.count == 2)
+    #expect(capture.requests.count == 3)
+  }
+
+  @Test
+  func rejectedSearchSurvivesRestartWithoutReplayingOrExposingTheResponse() throws {
+    let root = try RouterTestDirectory()
+    let accounts = SearchAccounts(root: root.url)
+    let payload = try RouterJSON.data(["id": "search", "model": "fixture"])
+    do {
+      let runtime = try RouterRuntime(
+        root: root.url, accounts: accounts,
+        connect: { _, _ in fatalError() },
+        search: { _ in Data("private response".utf8) })
+      defer { runtime.stop() }
+      try runtime.ledger.bind("task/turn", account: accounts.account.account.id)
+      #expect(throws: RouterSearchError.invalidResponse) {
+        try runtime.webSearch(payload, headers: metadata("task", "turn"))
+      }
+    }
+    let capture = SearchCapture()
+    let restored = try makeRuntime(accounts, capture)
+    defer { restored.stop() }
+    #expect(try restored.ledger.bound("task/turn") == accounts.account.account.id)
+    #expect(throws: RouterFailure.self) {
+      try restored.webSearch(payload, headers: metadata("task", "turn"))
+    }
+    #expect(capture.requests.isEmpty)
   }
 
   @Test
