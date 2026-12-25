@@ -24,8 +24,25 @@ enum RouterSearch {
     let (data, status) = try RouterHTTP.exchange(
       request, maximumBytes: maximumBytes, deadline: .now() + 65)
     guard status == 200 else {
-      throw RouterFailure("Web search failed for the bound account (HTTP \(status)).")
+      throw RouterSearchError.service(status)
     }
     return data
+  }
+}
+
+/// Only these bounded diagnostics may cross the local search interface.
+enum RouterSearchError: LocalizedError, Equatable {
+  case service(Int)
+  case timeout
+  case transport
+  case invalidResponse
+
+  var errorDescription: String? {
+    switch self {
+    case .service(let status): return "Web search service returned HTTP \(status)."
+    case .timeout: return "Web search timed out."
+    case .transport: return "Web search transport failed."
+    case .invalidResponse: return "Web search returned an invalid response."
+    }
   }
 }

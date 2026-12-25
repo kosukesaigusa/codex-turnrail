@@ -221,8 +221,12 @@ final class RouterRuntime: @unchecked Sendable {
         guard let raw = request.headers["content-length"], let size = Int(raw),
           (1...RouterSearch.maximumBytes).contains(size)
         else { throw RouterFailure("Invalid web search request size.") }
-        try socket.reply(
-          status: 200, data: webSearch(socket.read(size), headers: request.headers))
+        do {
+          try socket.reply(
+            status: 200, data: webSearch(socket.read(size), headers: request.headers))
+        } catch let failure as RouterSearchError {
+          try socket.reply(status: 400, body: ["error": ["message": failure.localizedDescription]])
+        }
         return
       }
       guard request.path == "/\(secret)/v1/responses",
@@ -280,18 +284,22 @@ final class RouterRuntime: @unchecked Sendable {
     let fingerprint = try RouterJSON.hash(
       RouterJSON.data(["kind": "web_search", "turn": key, "body": body]))
     try ledger.begin(fingerprint, turn: key)
+    let response: Data
     do {
-      let response = try search(
+      response = try search(
         RouterSearch.request(body: data, headers: headers, account: account))
       guard response.count <= RouterSearch.maximumBytes,
-        try RouterJSON.object(response)["output"] is String
-      else { throw RouterFailure("Web search returned an invalid response.") }
-      try ledger.finish(fingerprint, turn: key)
-      return response
+        let result = try? RouterJSON.object(response), result["output"] is String
+      else { throw RouterSearchError.invalidResponse }
     } catch {
-      try ledger.fail(key)
-      throw error
+      // Retire only this read-only operation. Never replay it or change the binding.
+      try ledger.cancel(fingerprint, turn: key)
+      if let failure = error as? RouterSearchError { throw failure }
+      if error is RouterHTTPDeadlineExceeded { throw RouterSearchError.timeout }
+      throw RouterSearchError.transport
     }
+    try ledger.finish(fingerprint, turn: key)
+    return response
   }
 
   private func route(
